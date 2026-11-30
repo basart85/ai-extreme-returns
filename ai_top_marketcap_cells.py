@@ -20,8 +20,8 @@ SHARE_CLASS_ALIASES = {"GOOG": "GOOGL"}
 
 # Date to rank on. None = today (live market caps).
 # A past date, e.g. pd.Timestamp("2026-09-25"), ranks by market cap at that day's close.
-#AS_OF = None
-AS_OF = pd.Timestamp("2026-11-29")
+AS_OF = None
+#AS_OF = pd.Timestamp("2026-11-29")
 
 # %% Function definitions
 def etf_holdings(etf: str) -> list[str]:

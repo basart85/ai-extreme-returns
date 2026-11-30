@@ -1,16 +1,8 @@
 [
   {
-    "week_ending": "2026-11-29",
-    "flagged": [
-      "AMZN",
-      "AVGO",
-      "GOOGL",
-      "META",
-      "NVDA",
-      "TSLA",
-      "TSM"
-    ],
-    "file": "reports/2026-11-29.html"
+    "week_ending": "2026-11-27",
+    "flagged": [],
+    "file": "reports/2026-11-27.html"
   },
   {
     "week_ending": "2026-11-20",
