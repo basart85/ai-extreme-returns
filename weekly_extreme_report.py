@@ -6,7 +6,6 @@ Reads   extreme_news_last_week.csv  (saved in Step 16)
 Writes  extreme_returns_report.html (open in a browser; Print > Save as PDF for a PDF)
 
 Run from the folder that holds the CSVs:  python3 weekly_extreme_report.py
-For a past week:                          python3 weekly_extreme_report.py --week-ending 2026-09-25
 Requires: pip install yfinance pandas matplotlib feedparser googlenewsdecoder
 """
 import base64
@@ -36,8 +35,7 @@ except ImportError:          # links fall back to Google News redirects
 NEWS_CSV = "extreme_news_last_week.csv"
 ARTICLES_CSV = "extreme_news_articles.csv"
 OUT_HTML = "extreme_returns_report.html"
-CARD_PNG = "extreme_returns_chart.png"   # 1200x630 preview image for X / LinkedIn / WhatsApp
-META_JSON = "extreme_returns_report.json"  # which week the report covers (read by build_site.py)
+CARD_PNG = "output/extreme_returns_chart.png"   # 1200x630 preview image for X / LinkedIn / WhatsApp
 URL_CACHE = Path("resolved_urls.json")   # remembers decoded links so re-runs are fast
 
 # Assets to plot. None = only the assets that had an extreme day last week.
@@ -69,20 +67,12 @@ def load_articles() -> pd.DataFrame | None:
     return pd.read_csv(ARTICLES_CSV, parse_dates=["date"])
 
 
-def last_week_returns(tickers: list[str], as_of: pd.Timestamp | None = None) -> pd.DataFrame:
-    """Daily returns for the trading week (Mon-Fri) ending on `as_of` (default: the latest close)."""
-    end = (as_of or pd.Timestamp.today()).normalize()
-    prices = yf.download(tickers + [BENCHMARK], start=end - pd.Timedelta(days=40),
-                         end=end + pd.Timedelta(days=1),      # yfinance's end date is exclusive
+def last_week_returns(tickers: list[str]) -> pd.DataFrame:
+    prices = yf.download(tickers + [BENCHMARK], period="1mo",
                          auto_adjust=True, progress=False)["Close"]
     rets = prices.pct_change().dropna(how="all")
     rets.index = pd.to_datetime(rets.index).tz_localize(None)
-    rets = rets.loc[:end]
-    # the calendar week (Mon-Fri) of the last trading day on or before `end`;
-    # holiday weeks such as Thanksgiving simply have fewer days
-    last_day = rets[BENCHMARK].dropna().index[-1]
-    monday = last_day - pd.Timedelta(days=last_day.weekday())
-    rets = rets.loc[monday:last_day]
+    rets = rets.loc[rets[BENCHMARK].dropna().index[-5:]]      # past 5 trading days
     return rets.rename(columns={BENCHMARK: BENCHMARK_LABEL})
 
 
@@ -330,11 +320,7 @@ def news_section(row, articles: pd.DataFrame | None) -> str:
     return "".join(out)
 
 
-def build_report(as_of: pd.Timestamp | None = None):
-    # remove last run's outputs first, so a failed run can never leave an old week behind
-    for f in (OUT_HTML, CARD_PNG, META_JSON):
-        Path(f).unlink(missing_ok=True)
-
+def build_report():
     extremes = load_extremes().rename(columns={"return_%": "return_pct"})
     articles = load_articles()
 
@@ -342,13 +328,8 @@ def build_report(as_of: pd.Timestamp | None = None):
     if not tickers:
         raise SystemExit("No extreme days last week and no PLOT_TICKERS set - nothing to report.")
 
-    rets = last_week_returns(list(tickers), as_of)
-    csv_days = extremes["date"]
+    rets = last_week_returns(list(tickers))
     extremes = extremes[extremes["date"].isin(rets.index)].sort_values(["date", "ticker"])
-    if extremes.empty and len(csv_days):
-        print(f"  WARNING: {NEWS_CSV} has extreme days from {csv_days.min():%d %b} to "
-              f"{csv_days.max():%d %b %Y}, none in the week {rets.index[0]:%d %b} - "
-              f"{rets.index[-1]:%d %b %Y}. Re-run the notebook with AS_OF set to this week.")
     week = f"{rets.index[0]:%d %b} – {rets.index[-1]:%d %b %Y}"
     chart = make_chart(rets, list(tickers), extremes,
                        card_title=f"AI stocks: extreme return days · {week}")
@@ -367,7 +348,7 @@ def build_report(as_of: pd.Timestamp | None = None):
         f"<div class='card'><h2>Summary</h2><p>{html.escape(intro)}</p>"
         "<p class='note'>Extreme = a daily return beyond the stock's own 5th or 95th percentile "
         "of daily returns over the trailing year.</p></div>",
-        "<div class='card'><h2>Daily returns over the week</h2>",
+        "<div class='card'><h2>Daily returns, past 5 trading days</h2>",
         f"<img alt='Line chart of daily returns for {', '.join(tickers)} and the {BENCHMARK_LABEL}"
         f" over the past five trading days, with extreme days highlighted' "
         f"src='data:image/png;base64,{chart}'>",
@@ -381,18 +362,8 @@ def build_report(as_of: pd.Timestamp | None = None):
                  "Data: Yahoo Finance, Google News.</p></main></body></html>")
 
     Path(OUT_HTML).write_text("".join(parts), encoding="utf-8")
-    Path(META_JSON).write_text(json.dumps({
-        "first_day": f"{rets.index[0]:%Y-%m-%d}",
-        "last_day": f"{rets.index[-1]:%Y-%m-%d}",
-        "flagged": flagged,
-    }, indent=1))
     print(f"Report written to {Path(OUT_HTML).resolve()}")
 
 
 if __name__ == "__main__":
-    import argparse
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--week-ending", help="last trading day of the week to report, YYYY-MM-DD "
-                                          "(default: the latest close)")
-    args = ap.parse_args()
-    build_report(pd.Timestamp(args.week_ending) if args.week_ending else None)
+    build_report()

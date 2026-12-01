@@ -2,9 +2,8 @@
 Add this week's report to the website folder and rebuild the home page.
 
 Run after weekly_extreme_report.py, from the same folder:
-    python3 build_site.py                      # publishes the week the report covers
-    python3 build_site.py --week-ending 2026-09-25   # same, but stops if the report is for another week
-    python3 build_site.py --remove 2026-11-29        # delete one week's report from the site
+    python3 build_site.py                      # week ending = most recent Friday
+    python3 build_site.py --week-ending 2026-09-25
 
 What it does:
   1. copies extreme_returns_report.html  ->  docs/reports/<week-ending>.html
@@ -24,8 +23,7 @@ from pathlib import Path
 import pandas as pd
 
 REPORT_HTML = Path("extreme_returns_report.html")
-CARD_PNG = Path("extreme_returns_chart.png")
-META_JSON = Path("extreme_returns_report.json")   # written by weekly_extreme_report.py
+CARD_PNG = Path("output/extreme_returns_chart.png")
 NEWS_CSV = Path("extreme_news_last_week.csv")
 SITE = Path("docs")   # GitHub Pages: Settings > Pages > branch main, folder /docs
 
@@ -95,10 +93,6 @@ def update_catalog(week: date, tickers: list[str]) -> list[dict]:
     path = SITE / "reports.json"
     catalog = json.loads(path.read_text()) if path.exists() else []
     catalog = [c for c in catalog if c["week_ending"] != f"{week:%Y-%m-%d}"]   # replace re-runs
-    missing = [c for c in catalog if not (SITE / c["file"]).exists()]
-    for c in missing:   # entries whose report file was deleted or never created
-        print(f"  removed {c['week_ending']} from the home page: {SITE / c['file']} not found")
-    catalog = [c for c in catalog if c not in missing]
     catalog.append({"week_ending": f"{week:%Y-%m-%d}", "flagged": tickers,
                     "file": f"reports/{week:%Y-%m-%d}.html"})
     catalog.sort(key=lambda c: c["week_ending"], reverse=True)
@@ -157,48 +151,16 @@ Data: Yahoo Finance, Google News.</footer></main></body></html>"""
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--week-ending", help="YYYY-MM-DD; optional check that the report is for this "
-                                          "week (default: the week the report covers)")
-    ap.add_argument("--remove", metavar="YYYY-MM-DD",
-                    help="delete that week's report from the site and rebuild the home page")
+    ap.add_argument("--week-ending", help="YYYY-MM-DD (default: most recent Friday)")
     args = ap.parse_args()
+    week = (datetime.strptime(args.week_ending, "%Y-%m-%d").date()
+            if args.week_ending else last_friday())
 
+    if not REPORT_HTML.exists():
+        raise SystemExit(f"{REPORT_HTML} not found - run weekly_extreme_report.py first.")
     if "<your-username>" in SITE_URL:
         raise SystemExit("Set SITE_URL at the top of build_site.py to your site's address first.")
-
-    if args.remove:
-        stem = datetime.strptime(args.remove, "%Y-%m-%d").strftime("%Y-%m-%d")
-        path = SITE / "reports.json"
-        catalog = json.loads(path.read_text()) if path.exists() else []
-        kept = [c for c in catalog if c["week_ending"] != stem]
-        deleted = []
-        for ext in ("html", "png"):
-            f = SITE / "reports" / f"{stem}.{ext}"
-            if f.exists():
-                f.unlink()
-                deleted.append(str(f))
-        if len(kept) == len(catalog) and not deleted:
-            raise SystemExit(f"No report dated {stem} found in {SITE}/ - nothing removed.")
-        path.write_text(json.dumps(kept, indent=2))
-        build_index(kept)
-        print(f"Removed {stem}: " + (", ".join(deleted) or "home page entry only")
-              + f". Site now has {len(kept)} report(s).")
-        print("On GitHub, also delete the same files from docs/reports/ and upload "
-              "docs/index.html and docs/reports.json.")
-        raise SystemExit(0)
-    if not REPORT_HTML.exists() or not META_JSON.exists():
-        raise SystemExit(f"{REPORT_HTML} or {META_JSON} not found - run weekly_extreme_report.py "
-                         "first (and check that it finished without errors).")
-
-    meta = json.loads(META_JSON.read_text())
-    week = datetime.strptime(meta["last_day"], "%Y-%m-%d").date()   # report's last trading day
-    if args.week_ending:
-        asked = datetime.strptime(args.week_ending, "%Y-%m-%d").date()
-        if not (asked - timedelta(days=6) <= week <= asked):
-            raise SystemExit(f"The report on disk covers {meta['first_day']} to {meta['last_day']}, "
-                             f"not the week ending {asked}. Re-run weekly_extreme_report.py "
-                             f"--week-ending {asked} first.")
-    tickers = meta["flagged"]
+    tickers = flagged_tickers()
     publish_report(week, tickers)
     catalog = update_catalog(week, tickers)
     build_index(catalog)
