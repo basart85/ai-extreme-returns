@@ -1,11 +1,19 @@
 """
 Weekly extreme-returns report.
 
-Reads   extreme_news_last_week.csv  (saved in Step 16)
-        extreme_news_articles.csv   (optional, saved in Step 14 - adds article links)
+Finds each stock's extreme days in the chosen week from its own trailing year of returns:
+beyond the 5% tails, widened to 7.5% and then 10% if no stock has any (see THRESHOLDS).
+Then fetches the news for each extreme day.
+
+Reads   top_tickers.csv             (the stocks to check; else the tickers in extreme_news.csv)
+        extreme_news_last_week.csv  (optional - saved headlines/links used if live news fails)
+        extreme_news_articles.csv   (optional - one row per article)
 Writes  extreme_returns_report.html (open in a browser; Print > Save as PDF for a PDF)
+        extreme_returns_chart.png   (social preview image)
+        extreme_returns_report.json (week, flagged stocks and threshold, read by build_site.py)
 
 Run from the folder that holds the CSVs:  python3 weekly_extreme_report.py
+For a past week:                          python3 weekly_extreme_report.py --week-ending 2026-09-25
 Requires: pip install yfinance pandas matplotlib feedparser googlenewsdecoder
 """
 import base64
@@ -34,18 +42,27 @@ except ImportError:          # links fall back to Google News redirects
 
 NEWS_CSV = "extreme_news_last_week.csv"
 ARTICLES_CSV = "extreme_news_articles.csv"
+TOP_CSV = "top_tickers.csv"     # the top-N tickers to check (saved by the notebook; optional)
+YEAR_CSV = "extreme_news.csv"   # used for the ticker list when top_tickers.csv is missing
 OUT_HTML = "extreme_returns_report.html"
-CARD_PNG = "output/extreme_returns_chart.png"   # 1200x630 preview image for X / LinkedIn / WhatsApp
+CARD_PNG = "extreme_returns_chart.png"   # 1200x630 preview image for X / LinkedIn / WhatsApp
+META_JSON = "extreme_returns_report.json"  # which week the report covers (read by build_site.py)
 URL_CACHE = Path("resolved_urls.json")   # remembers decoded links so re-runs are fast
 
-# Assets to plot. None = only the assets that had an extreme day last week.
-# Or list them, e.g. ["NVDA", "MSFT", "GOOGL", "AMZN", "META"], to plot all five.
+# Assets to check and plot. None = the top-N tickers from top_tickers.csv (or extreme_news.csv);
+# only those with an extreme day are plotted. Or list them, e.g. ["NVDA", "MSFT", "GOOGL"],
+# to check and plot exactly these.
 PLOT_TICKERS = None
 
 BENCHMARK = "^GSPC"
 BENCHMARK_LABEL = "S&P 500"
 MAX_HEADLINES = 6
 FETCH_NEWS = True    # fetch each extreme day's headlines + links from Google News while building
+
+# Tail thresholds tried in order (percent in each tail). A day is extreme when a stock's return is
+# below its own bottom-X% cutoff or above its top-X% cutoff, from the trailing year of daily
+# returns. If no stock has such a day in the week at 5%, try 7.5%, then 10%.
+THRESHOLDS = (5.0, 7.5, 10.0)
 
 # Categorical palette in fixed order (validated default), benchmark in neutral gray.
 SERIES_COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#4a3aa7"]
@@ -54,10 +71,73 @@ INK, INK_2, GRID = "#0b0b0b", "#52514e", "#e6e5e1"
 
 
 # ---------------------------------------------------------------- data
-def load_extremes() -> pd.DataFrame:
+def load_csv_headlines() -> pd.DataFrame:
+    """Headlines and links saved by the notebook (used as a fallback for the news)."""
+    if not Path(NEWS_CSV).exists():
+        return pd.DataFrame(columns=["ticker", "date", "headlines", "links"])
     df = pd.read_csv(NEWS_CSV, parse_dates=["date"])
-    df["headlines"] = df.get("headlines", "").fillna("")
-    return df
+    for col in ("headlines", "links"):
+        df[col] = df[col].fillna("") if col in df else ""
+    return df[["ticker", "date", "headlines", "links"]]
+
+
+def load_universe() -> list[str]:
+    """Tickers to check: PLOT_TICKERS, else top_tickers.csv, else extreme_news.csv, else the
+    weekly CSV."""
+    if PLOT_TICKERS:
+        return list(PLOT_TICKERS)
+    for f in (TOP_CSV, YEAR_CSV, NEWS_CSV):
+        if Path(f).exists():
+            col = pd.read_csv(f).get("ticker")
+            if col is not None and col.notna().any():
+                if f != TOP_CSV:
+                    print(f"  {TOP_CSV} not found - checking the tickers listed in {f}")
+                return sorted(col.dropna().astype(str).unique())
+    return []
+
+
+def year_returns(tickers: list[str], as_of: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Daily returns over the year ending on the last trading day on or before `as_of`."""
+    end = (as_of or pd.Timestamp.today()).normalize()
+    start = end - pd.DateOffset(years=1)
+    prices = yf.download(tickers + [BENCHMARK], start=start - pd.Timedelta(days=10),
+                         end=end + pd.Timedelta(days=1),      # yfinance's end date is exclusive
+                         auto_adjust=True, progress=False)["Close"]
+    rets = prices.pct_change().dropna(how="all")
+    rets.index = pd.to_datetime(rets.index).tz_localize(None)
+    return rets.loc[start:end].rename(columns={BENCHMARK: BENCHMARK_LABEL})
+
+
+def week_of(rets: pd.DataFrame) -> pd.DataFrame:
+    """The calendar week (Mon-Fri) of the last trading day; holiday weeks have fewer days."""
+    last_day = rets[BENCHMARK_LABEL].dropna().index[-1]
+    monday = last_day - pd.Timedelta(days=last_day.weekday())
+    return rets.loc[monday:last_day]
+
+
+def find_extremes(year: pd.DataFrame, week_index: pd.DatetimeIndex,
+                  tickers: list[str]) -> tuple[pd.DataFrame, float | None]:
+    """Try each threshold in THRESHOLDS; return the week's extreme days at the first one that
+    finds any, and that threshold (None if none does)."""
+    for level in THRESHOLDS:
+        q = level / 100
+        rows = []
+        for t in tickers:
+            r = year[t].dropna()
+            if r.empty:
+                continue
+            lo, hi = r.quantile(q), r.quantile(1 - q)
+            wk = r.loc[r.index.isin(week_index)]
+            for d, v in wk.items():
+                if v <= lo or v >= hi:
+                    rows.append({"ticker": t, "date": d, "return_pct": round(v * 100, 2),
+                                 "tail": f"{'bottom' if v <= lo else 'top'} {level:g}%",
+                                 "cutoff_low_pct": round(lo * 100, 2),
+                                 "cutoff_high_pct": round(hi * 100, 2)})
+        if rows:
+            return pd.DataFrame(rows).sort_values(["date", "ticker"]).reset_index(drop=True), level
+        print(f"  no extreme days at the {level:g}% level")
+    return pd.DataFrame(columns=["ticker", "date", "return_pct", "tail"]), None
 
 
 def load_articles() -> pd.DataFrame | None:
@@ -65,15 +145,6 @@ def load_articles() -> pd.DataFrame | None:
         print(f"  {ARTICLES_CSV} not found - using headlines and links from {NEWS_CSV}")
         return None
     return pd.read_csv(ARTICLES_CSV, parse_dates=["date"])
-
-
-def last_week_returns(tickers: list[str]) -> pd.DataFrame:
-    prices = yf.download(tickers + [BENCHMARK], period="1mo",
-                         auto_adjust=True, progress=False)["Close"]
-    rets = prices.pct_change().dropna(how="all")
-    rets.index = pd.to_datetime(rets.index).tz_localize(None)
-    rets = rets.loc[rets[BENCHMARK].dropna().index[-5:]]      # past 5 trading days
-    return rets.rename(columns={BENCHMARK: BENCHMARK_LABEL})
 
 
 # ---------------------------------------------------------------- chart
@@ -320,24 +391,48 @@ def news_section(row, articles: pd.DataFrame | None) -> str:
     return "".join(out)
 
 
-def build_report():
-    extremes = load_extremes().rename(columns={"return_%": "return_pct"})
+def build_report(as_of: pd.Timestamp | None = None):
+    # remove last run's outputs first, so a failed run can never leave an old week behind
+    for f in (OUT_HTML, CARD_PNG, META_JSON):
+        Path(f).unlink(missing_ok=True)
+
     articles = load_articles()
+    universe = load_universe()
+    if not universe:
+        raise SystemExit(f"No tickers to check - save {TOP_CSV} from the notebook or set PLOT_TICKERS.")
 
-    tickers = PLOT_TICKERS or sorted(extremes["ticker"].unique())
-    if not tickers:
-        raise SystemExit("No extreme days last week and no PLOT_TICKERS set - nothing to report.")
-
-    rets = last_week_returns(list(tickers))
-    extremes = extremes[extremes["date"].isin(rets.index)].sort_values(["date", "ticker"])
+    year = year_returns(universe, as_of)
+    rets = week_of(year)
     week = f"{rets.index[0]:%d %b} – {rets.index[-1]:%d %b %Y}"
-    chart = make_chart(rets, list(tickers), extremes,
-                       card_title=f"AI stocks: extreme return days · {week}")
+
+    extremes, level = find_extremes(year, rets.index, universe)
+    if level is None:
+        raise SystemExit(f"No extreme days in {week} for {', '.join(universe)}, even at the "
+                         f"{THRESHOLDS[-1]:g}% level - nothing to report.")
+
+    # attach the notebook's saved headlines/links (fallback when live news fetching finds nothing)
+    extremes = extremes.merge(load_csv_headlines(), on=["ticker", "date"], how="left")
+    extremes[["headlines", "links"]] = extremes[["headlines", "links"]].fillna("")
 
     flagged = sorted(extremes["ticker"].unique())
-    intro = (f"{len(flagged)} asset(s) had at least one day in their own top or bottom 5% of daily "
-             f"returns over the past year: {', '.join(flagged)}." if flagged
-             else "No asset had a top- or bottom-5% return day this week.")
+    tickers = list(PLOT_TICKERS) if PLOT_TICKERS else flagged
+    chart = make_chart(rets, tickers, extremes,
+                       card_title=f"AI stocks: extreme return days ({level:g}% tails) · {week}")
+
+    base = f"{THRESHOLDS[0]:g}%"
+    pct_lo, pct_hi = f"{level:g}th", f"{100 - level:g}th"
+    intro = (f"{len(flagged)} asset(s) had at least one day in their own top or bottom {level:g}% "
+             f"of daily returns over the past year: {', '.join(flagged)}.")
+    if level != THRESHOLDS[0]:
+        tried = " or ".join(f"{x:g}%" for x in THRESHOLDS if x < level)
+        intro += (f" No asset had an extreme day at the {tried} level, so the threshold was "
+                  f"widened to {level:g}%.")
+    level_note = (f"Threshold used this week: {level:g}% in each tail. A day is extreme when a "
+                  f"stock's daily return is below its own {pct_lo} percentile or above its "
+                  f"{pct_hi} percentile of daily returns over the trailing year. The standard "
+                  f"threshold is {base}; it is widened to "
+                  + " and then ".join(f"{x:g}%" for x in THRESHOLDS[1:])
+                  + " only when no stock has an extreme day at the narrower level.")
 
     parts = [
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
@@ -346,14 +441,13 @@ def build_report():
         "<h1>AI stocks: extreme return days</h1>",
         f"<p class='sub'>Week of {week} · benchmark: {BENCHMARK_LABEL}</p>",
         f"<div class='card'><h2>Summary</h2><p>{html.escape(intro)}</p>"
-        "<p class='note'>Extreme = a daily return beyond the stock's own 5th or 95th percentile "
-        "of daily returns over the trailing year.</p></div>",
-        "<div class='card'><h2>Daily returns, past 5 trading days</h2>",
+        f"<p class='note'>{html.escape(level_note)}</p></div>",
+        "<div class='card'><h2>Daily returns over the week</h2>",
         f"<img alt='Line chart of daily returns for {', '.join(tickers)} and the {BENCHMARK_LABEL}"
-        f" over the past five trading days, with extreme days highlighted' "
+        f" over the week, with extreme days highlighted' "
         f"src='data:image/png;base64,{chart}'>",
-        returns_table(rets, list(tickers) + [BENCHMARK_LABEL], extremes),
-        "<p class='note'>Bold, underlined values are extreme days.</p></div>",
+        returns_table(rets, tickers + [BENCHMARK_LABEL], extremes),
+        f"<p class='note'>Bold, underlined values are extreme days ({level:g}% tails).</p></div>",
         "<h2>News on extreme days</h2>",
     ]
     parts += [news_section(r, articles) for r in extremes.itertuples(index=False)]
@@ -362,8 +456,19 @@ def build_report():
                  "Data: Yahoo Finance, Google News.</p></main></body></html>")
 
     Path(OUT_HTML).write_text("".join(parts), encoding="utf-8")
+    Path(META_JSON).write_text(json.dumps({
+        "first_day": f"{rets.index[0]:%Y-%m-%d}",
+        "last_day": f"{rets.index[-1]:%Y-%m-%d}",
+        "flagged": flagged,
+        "threshold_pct": level,
+    }, indent=1))
     print(f"Report written to {Path(OUT_HTML).resolve()}")
 
 
 if __name__ == "__main__":
-    build_report()
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--week-ending", help="last trading day of the week to report, YYYY-MM-DD "
+                                          "(default: the latest close)")
+    args = ap.parse_args()
+    build_report(pd.Timestamp(args.week_ending) if args.week_ending else None)

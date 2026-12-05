@@ -115,6 +115,7 @@ N = 5
 top = caps.sort_values("market_cap", ascending=False).head(N).copy()
 top["market_cap_$bn"] = (top["market_cap"] / 1e9).round(1)
 top[["ticker", "price", "market_cap_$bn"]].reset_index(drop=True)
+top[["ticker"]].to_csv("top_tickers.csv", index=False)
 
 # %% Step 4 (optional): point-in-time market cap history for the top names
 hist = pd.concat([historical_market_cap(t) for t in top["ticker"]], axis=1)
