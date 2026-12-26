@@ -1,5 +1,13 @@
 [
   {
+    "week_ending": "2026-12-24",
+    "flagged": [
+      "NVDA"
+    ],
+    "threshold_pct": 5.0,
+    "file": "reports/2026-12-24.html"
+  },
+  {
     "week_ending": "2026-12-18",
     "flagged": [
       "AMZN",
